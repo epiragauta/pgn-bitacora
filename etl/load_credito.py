@@ -109,8 +109,51 @@ def leer_marzo(wb):
     return port, ent, hist
 
 
-# ─────────────────────────── Formato JUNIO ───────────────────────────────────
-def leer_junio(wb):
+# ──────────────────── Formato JUNIO en adelante (mensual) ─────────────────────
+def _pick_exec_sheet(wb, mes):
+    """Elige la hoja de ejecución por entidad `Presupuestal_<mes>`.
+    `mes` es el nombre en español como aparece en la hoja (p. ej. 'Agosto',
+    'junio'); el match es case-insensitive. Si no se da `mes` o no existe,
+    cae a la hoja `Presupuestal_junio` (comportamiento histórico)."""
+    objetivo = f"presupuestal_{mes}".lower() if mes else None
+    por_nombre = {s.lower(): s for s in wb.sheetnames}
+    if objetivo and objetivo in por_nombre:
+        return por_nombre[objetivo]
+    if 'presupuestal_junio' in por_nombre:
+        return por_nombre['presupuestal_junio']
+    # último recurso: cualquier hoja Presupuestal_<mes>
+    for low, real in por_nombre.items():
+        if low.startswith('presupuestal_'):
+            return real
+    raise SystemExit("No se encontró una hoja 'Presupuestal_<mes>' de ejecución por entidad.")
+
+
+def _detectar_cols_valor(H):
+    """Ubica las 4 columnas monetarias (vigente/comprometido/obligado/pagado)
+    por nombre, tolerando variantes entre cortes:
+      junio : 'Vigente_Jun' · 'Comprometido_Jun' · 'Obligado_Jun' · 'Pagado_Jun'
+      agosto: 'Suma de Vig_Ago' · 'Suma de Comp_Ago' · 'Suma de Oblig_Ago' · 'Suma de Pag_Ago'
+    Se ignoran las columnas de porcentaje ('% Comp', '% Eje', ...)."""
+    def norm(h):
+        h = h.lower().strip()
+        return h[len('suma de '):].strip() if h.startswith('suma de ') else h
+    col = {'v': None, 'c': None, 'o': None, 'p': None}
+    for h, i in H.items():
+        if h.strip().startswith('%'):
+            continue
+        n = norm(h)
+        if   n.startswith('vig')          and col['v'] is None: col['v'] = i
+        elif n.startswith('comp')         and col['c'] is None: col['c'] = i
+        elif n.startswith('obl')          and col['o'] is None: col['o'] = i
+        elif n.startswith('pag')          and col['p'] is None: col['p'] = i
+    faltan = [k for k, v in col.items() if v is None]
+    if faltan:
+        raise SystemExit(f"No se hallaron columnas de valor {faltan} en la hoja de ejecución. "
+                         f"Encabezados: {list(H)}")
+    return col
+
+
+def leer_junio(wb, mes=None):
     # 1) Portafolio (encabezado en fila 2; se lee por nombre de columna)
     rows = list(wb['Portafolio'].iter_rows(values_only=True))
     hi = find_header_row(rows, 'NOMBRE PROYECTO')
@@ -133,25 +176,30 @@ def leer_junio(wb):
                      to_f(g(r, 'MONTO ACTUAL (USD)')),
                      to_f(g(r, 'MONTO DESEMBOLSADO (USD)')) or 0.0))
 
-    # 2) Ejecución por entidad: agregar "Presupuestal_junio" por (Sigla, Sector)
-    rows = list(wb['Presupuestal_junio'].iter_rows(values_only=True))
+    # 2) Ejecución por entidad: agregar la hoja Presupuestal_<mes> por (Sigla|Unidad, Sector)
+    exec_sheet = _pick_exec_sheet(wb, mes)
+    print(f"Hoja de ejecución por entidad: {exec_sheet}", file=sys.stderr)
+    rows = list(wb[exec_sheet].iter_rows(values_only=True))
     hi = find_header_row(rows, 'Sector')
     H = {clean(h): i for i, h in enumerate(rows[hi]) if clean(h)}
+    cv = _detectar_cols_valor(H)
     def gp(r, name):
         i = H.get(name)
         return r[i] if i is not None and i < len(r) else None
+    def gi(r, i):
+        return r[i] if i is not None and i < len(r) else None
     acc = {}
     for r in rows[hi+1:]:
-        sigla = clean(gp(r, 'Sigla'))
+        sigla = clean(gp(r, 'Sigla'))       # ausente desde agosto → se usa Unidad Ejecutora
         sector = clean(gp(r, 'Sector'))
         if not sigla and not sector:
             continue
         key = (sigla or clean(gp(r, 'Unidad Ejecutora')), sector)
         a = acc.setdefault(key, {'v': 0.0, 'c': 0.0, 'o': 0.0, 'p': 0.0})
-        a['v'] += to_f(gp(r, 'Vigente_Jun')) or 0.0
-        a['c'] += to_f(gp(r, 'Comprometido_Jun')) or 0.0
-        a['o'] += to_f(gp(r, 'Obligado_Jun')) or 0.0
-        a['p'] += to_f(gp(r, 'Pagado_Jun')) or 0.0
+        a['v'] += to_f(gi(r, cv['v'])) or 0.0
+        a['c'] += to_f(gi(r, cv['c'])) or 0.0
+        a['o'] += to_f(gi(r, cv['o'])) or 0.0
+        a['p'] += to_f(gi(r, cv['p'])) or 0.0
     ent = []
     for (entidad, sector), a in acc.items():
         v = a['v']
@@ -195,12 +243,16 @@ def main():
     ap = argparse.ArgumentParser(description="ETL Crédito Externo (Sec 7).")
     ap.add_argument('--file', default=DEFAULT_FILE)
     ap.add_argument('--db', default=DEFAULT_DB)
+    ap.add_argument('--mes', default=None,
+                    help="Mes de la hoja de ejecución por entidad (p. ej. 'Agosto'). "
+                         "Elige 'Presupuestal_<mes>'; por defecto usa Presupuestal_junio.")
     args = ap.parse_args()
 
     wb = openpyxl.load_workbook(args.file, data_only=True)
-    if 'Presupuestal_junio' in wb.sheetnames or 'PresupuestalXAño' in wb.sheetnames:
+    if 'PresupuestalXAño' in wb.sheetnames or any(
+            s.lower().startswith('presupuestal_') for s in wb.sheetnames):
         fmt = 'junio'
-        port, ent, hist = leer_junio(wb)
+        port, ent, hist = leer_junio(wb, args.mes)
     else:
         fmt = 'marzo'
         port, ent, hist = leer_marzo(wb)

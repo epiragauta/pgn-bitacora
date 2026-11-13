@@ -79,19 +79,37 @@ REGION_NORM: dict[str, str] = {
     "PACÍFICO":  "PACÍFICO",
 }
 
-# Columnas (0-indexed) de cada año: (inicio_slice, fin_slice)
-# Año  2022: cols 2-5  → índices 1-4
-# Año  2023: cols 7-10 → índices 6-9
-# Año  2024: cols 12-15 → índices 11-14
-# Año  2025: cols 16-19 → índices 15-18
-# Año  2026: cols 20-23 → índices 19-22
-YEAR_COLS: dict[int, tuple[int, int]] = {
+# Columnas (0-indexed) de cada año: (inicio_slice, fin_slice), 4 campos por año
+# (Aprop., Comp., Oblig., Pago). El layout del Excel cambia entre cortes: hasta
+# junio-2026 los bloques 2025/2026 iban pegados (2025=15-18, 2026=19-22); desde
+# agosto-2026 se intercalan columnas separadoras tras cada año (2025=16-19,
+# 2026=21-24). Por eso las columnas se detectan dinámicamente de la fila de años
+# (ver detect_year_cols) en vez de fijarlas aquí.
+YEAR_COLS_FALLBACK: dict[int, tuple[int, int]] = {
     2022: (1,  5),
     2023: (6,  10),
     2024: (11, 15),
     2025: (15, 19),
     2026: (19, 23),
 }
+
+
+def detect_year_cols(ws) -> dict[int, tuple[int, int]]:
+    """Ubica la fila de años (2022–2026) y devuelve, por año, la columna donde
+    arranca su bloque de 4 campos: {año: (col, col+4)}. La etiqueta del año queda
+    en la misma columna que su primer campo (Aprop.)."""
+    for row in ws.iter_rows(min_row=1, max_row=10, values_only=True):
+        cols: dict[int, tuple[int, int]] = {}
+        for c, v in enumerate(row):
+            try:
+                y = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 2022 <= y <= 2035:
+                cols[y] = (c, c + 4)
+        if len(cols) >= 2:
+            return cols
+    return dict(YEAR_COLS_FALLBACK)
 
 SKIP_LABELS = {"Total general", "Fuente: DNP - DIFP.", "Fuente: DNP - DIFP"}
 
@@ -109,7 +127,7 @@ def _pct(num: float, den: float) -> float | None:
     return None
 
 
-def parse_sheet(ws) -> list[dict]:
+def parse_sheet(ws, year_cols: dict[int, tuple[int, int]]) -> list[dict]:
     """Extrae filas normalizadas de la hoja de regionalización."""
     records = []
     current_region = None
@@ -119,7 +137,7 @@ def parse_sheet(ws) -> list[dict]:
     for row in ws.iter_rows(min_row=6, values_only=True):
         label = str(row[0]).strip() if row[0] else ""
         if label == "Total general":
-            for year, (s, e) in YEAR_COLS.items():
+            for year, (s, e) in year_cols.items():
                 totals[year] = _safe_float(row[s])
             break
 
@@ -158,7 +176,7 @@ def parse_sheet(ws) -> list[dict]:
                 print(f"  [AVISO] Sin código DANE para: '{label}'")
 
         # Extraer valores por año
-        for year, (s, e) in YEAR_COLS.items():
+        for year, (s, e) in year_cols.items():
             vals = [_safe_float(row[i]) for i in range(s, e)]
             aprop, comp, oblig, pago = vals
 
@@ -203,7 +221,10 @@ def run(xlsx_path: Path, db_path: Path) -> None:
     print(f"Hoja de regionalización: {hoja}")
     ws = wb[hoja]
 
-    records = parse_sheet(ws)
+    year_cols = detect_year_cols(ws)
+    print(f"Columnas por año detectadas: "
+          f"{ {y: c for y, (c, _) in sorted(year_cols.items())} }")
+    records = parse_sheet(ws, year_cols)
     print(f"Registros extraídos: {len(records)}")
 
     conn = sqlite3.connect(db_path)
