@@ -53,6 +53,20 @@ nav{position:sticky;top:0;z-index:100;background:var(--bl);box-shadow:0 1px 0 va
 .bit-loading[hidden]{display:none}
 .bit-spinner{width:13px;height:13px;border:2px solid rgba(0,195,193,.28);border-top-color:#00c3c1;border-radius:50%;animation:bitspin .7s linear infinite;flex-shrink:0}
 @keyframes bitspin{to{transform:rotate(360deg)}}
+/* Overlay de carga inicial (primera apertura). Evita que se perciba una
+   inconsistencia entre el selector —que marca la última bitácora disponible—
+   y el encabezado, que conserva los datos embebidos (p. ej. "Mar 2026")
+   mientras la app consulta la API y actualiza todas las secciones. */
+#bootLoader{position:fixed;inset:0;z-index:2000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#fff;text-align:center;padding:24px;transition:opacity .45s ease}
+#bootLoader .bl-badge{background:#00c3c1;color:#fff;font-weight:900;font-size:15px;letter-spacing:.08em;padding:7px 14px;border-radius:7px}
+#bootLoader .bl-spin{width:46px;height:46px;border:4px solid rgba(0,195,193,.22);border-top-color:#00c3c1;border-radius:50%;animation:bitspin .7s linear infinite}
+#bootLoader .bl-title{font-size:17px;font-weight:900;color:#1a1a1a}
+#bootLoader .bl-msg{font-size:13.5px;color:#6b6b6b;max-width:360px;line-height:1.55}
+#bootLoader .bl-bar{width:220px;height:4px;border-radius:3px;background:#ececec;overflow:hidden}
+#bootLoader .bl-bar::before{content:"";display:block;height:100%;width:38%;background:linear-gradient(90deg,#00c3c1,#fe1b7b);border-radius:3px;animation:blbar 1.2s ease-in-out infinite}
+@keyframes blbar{0%{transform:translateX(-130%)}100%{transform:translateX(330%)}}
+#bootLoader.bl-hide{opacity:0;pointer-events:none}
+@media(prefers-reduced-motion:reduce){#bootLoader .bl-spin{animation:none}#bootLoader .bl-bar::before{animation:none;width:100%}}
 .nav-inner{display:flex;align-items:center;gap:17px;max-width:1200px;margin:0 auto;padding:0 32px;height:54px}
 .nav-logo{display:flex;align-items:center;gap:8px;font-weight:800;font-size:14px;color:var(--gt);text-decoration:none;margin-right:auto}
 .logo-badge{background:var(--t);color:#fff;font-size:10px;font-weight:900;padding:2px 8px;border-radius:4px;letter-spacing:.06em}
@@ -598,6 +612,15 @@ footer strong{color:#fff}
 </style>
 </head>
 <body>
+
+<!-- OVERLAY DE CARGA INICIAL -->
+<div id="bootLoader" role="status" aria-live="polite" aria-label="Cargando datos de la Bitácora">
+  <span class="bl-badge">DNP</span>
+  <div class="bl-spin"></div>
+  <div class="bl-title">Bitácora de Inversión Pública</div>
+  <div class="bl-msg" id="bootMsg">Actualizando los datos al último corte disponible. Esto puede tardar unos segundos…</div>
+  <div class="bl-bar"></div>
+</div>
 
 <div id="progressBar"></div>
 <button id="backTop" title="Volver arriba" aria-label="Volver arriba"><i class="fas fa-arrow-up"></i></button>
@@ -3513,14 +3536,31 @@ function switchDrTab(i){
   document.getElementById('drBody').innerHTML=_drRender(DC[_drKey].tabs[i].html);
 }
 
+function hideBootLoader(){
+  const bl=document.getElementById('bootLoader');
+  if(!bl||bl.classList.contains('bl-hide'))return;
+  bl.classList.add('bl-hide');
+  setTimeout(()=>bl.remove(),500);
+}
+// Salvaguarda: si algún fetch se cuelga, nunca dejar el overlay bloqueando la vista.
+setTimeout(hideBootLoader,25000);
+
 async function initApp(){
-  const bitas=await af('/bitacoras',[]);
-  if(bitas.length){
-    activeBit=bitas[0]; // más reciente (API devuelve DESC)
-    buildSelector(bitas);
-    await init(activeBit.id);
-  } else {
-    await init(null);
+  try{
+    const bitas=await af('/bitacoras',[]);
+    if(bitas.length){
+      activeBit=bitas[0]; // más reciente (API devuelve DESC)
+      // Informar qué bitácora se está cargando: explica por qué el selector
+      // ya marca el último corte mientras el resto del tablero se actualiza.
+      const bm=document.getElementById('bootMsg');
+      if(bm)bm.textContent=`Cargando la bitácora ${activeBit.periodo} (corte ${fmtFecha(activeBit.corte_fecha)}) y actualizando todas las secciones…`;
+      buildSelector(bitas);
+      await init(activeBit.id);
+    } else {
+      await init(null);
+    }
+  }finally{
+    hideBootLoader();
   }
 }
 initApp();
