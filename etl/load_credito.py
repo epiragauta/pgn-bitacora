@@ -128,6 +128,40 @@ def _pick_exec_sheet(wb, mes):
     raise SystemExit("No se encontró una hoja 'Presupuestal_<mes>' de ejecución por entidad.")
 
 
+# Reconoce el mes por el sufijo de la hoja (abreviado o completo, es/en-mayúsculas).
+_MESES_NUM = {
+    'ene': 1, 'enero': 1, 'feb': 2, 'febrero': 2, 'mar': 3, 'marzo': 3,
+    'abr': 4, 'abril': 4, 'may': 5, 'mayo': 5, 'jun': 6, 'junio': 6,
+    'jul': 7, 'julio': 7, 'ago': 8, 'agosto': 8, 'sep': 9, 'sept': 9,
+    'septiembre': 9, 'oct': 10, 'octubre': 10, 'nov': 11, 'noviembre': 11,
+    'dic': 12, 'diciembre': 12,
+}
+
+
+def _pick_portafolio_sheet(wb, mes):
+    """Elige la hoja de portafolio de crédito `Portafolio_<mes>`.
+    Prioridad: match exacto del `mes` solicitado → hoja 'Portafolio' simple
+    (comportamiento histórico) → la hoja `Portafolio_<mes>` más reciente
+    disponible (el portafolio no siempre trae el mismo corte que la ejecución;
+    p. ej. octubre no tiene Portafolio_Oct y se usa el último, septiembre)."""
+    por_nombre = {s.lower(): s for s in wb.sheetnames}
+    if mes:
+        objetivo = f"portafolio_{mes}".lower()
+        if objetivo in por_nombre:
+            return por_nombre[objetivo]
+    if 'portafolio' in por_nombre:
+        return por_nombre['portafolio']
+    candidatos = []
+    for low, real in por_nombre.items():
+        if low.startswith('portafolio_'):
+            n = _MESES_NUM.get(low[len('portafolio_'):].strip())
+            if n:
+                candidatos.append((n, real))
+    if candidatos:
+        return max(candidatos)[1]
+    raise SystemExit("No se encontró una hoja 'Portafolio' de portafolio de crédito.")
+
+
 def _detectar_cols_valor(H):
     """Ubica las 4 columnas monetarias (vigente/comprometido/obligado/pagado)
     por nombre, tolerando variantes entre cortes:
@@ -155,7 +189,9 @@ def _detectar_cols_valor(H):
 
 def leer_junio(wb, mes=None):
     # 1) Portafolio (encabezado en fila 2; se lee por nombre de columna)
-    rows = list(wb['Portafolio'].iter_rows(values_only=True))
+    port_sheet = _pick_portafolio_sheet(wb, mes)
+    print(f"Hoja de portafolio: {port_sheet}", file=sys.stderr)
+    rows = list(wb[port_sheet].iter_rows(values_only=True))
     hi = find_header_row(rows, 'NOMBRE PROYECTO')
     H = {clean(h): i for i, h in enumerate(rows[hi]) if clean(h)}
     def g(r, name):
@@ -188,21 +224,34 @@ def leer_junio(wb, mes=None):
         return r[i] if i is not None and i < len(r) else None
     def gi(r, i):
         return r[i] if i is not None and i < len(r) else None
-    acc = {}
+    # El identificador de entidad varía por corte:
+    #   junio  → 'Sigla' · agosto → 'Unidad Ejecutora' · sep/oct → ya no hay
+    #   entidad y la granularidad es por 'Nombre Crédito'.
+    # Se agrega por entidad (clave única en la tabla) sumando sus sectores;
+    # el sector representativo es el de mayor vigente. Para agosto, donde cada
+    # entidad cae en un solo sector, el resultado es idéntico al anterior.
+    acc = {}            # entidad -> {v,c,o,p}
+    sect_acc = {}       # entidad -> {sector: vigente}
     for r in rows[hi+1:]:
-        sigla = clean(gp(r, 'Sigla'))       # ausente desde agosto → se usa Unidad Ejecutora
+        sigla = clean(gp(r, 'Sigla'))
         sector = clean(gp(r, 'Sector'))
-        if not sigla and not sector:
+        entidad = sigla or clean(gp(r, 'Unidad Ejecutora')) or clean(gp(r, 'Nombre Crédito'))
+        if not entidad:
             continue
-        key = (sigla or clean(gp(r, 'Unidad Ejecutora')), sector)
-        a = acc.setdefault(key, {'v': 0.0, 'c': 0.0, 'o': 0.0, 'p': 0.0})
-        a['v'] += to_f(gi(r, cv['v'])) or 0.0
+        v = to_f(gi(r, cv['v'])) or 0.0
+        a = acc.setdefault(entidad, {'v': 0.0, 'c': 0.0, 'o': 0.0, 'p': 0.0})
+        a['v'] += v
         a['c'] += to_f(gi(r, cv['c'])) or 0.0
         a['o'] += to_f(gi(r, cv['o'])) or 0.0
         a['p'] += to_f(gi(r, cv['p'])) or 0.0
+        if sector:
+            s = sect_acc.setdefault(entidad, {})
+            s[sector] = s.get(sector, 0.0) + v
     ent = []
-    for (entidad, sector), a in acc.items():
+    for entidad, a in acc.items():
         v = a['v']
+        sect_map = sect_acc.get(entidad, {})
+        sector = max(sect_map.items(), key=lambda kv: kv[1])[0] if sect_map else '—'
         ent.append((entidad, sector,
                     None,                                   # apr_inicial no existe en junio
                     round(v/1e9, 3) if v else None,
